@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS store_orders (
   id VARCHAR(50) NOT NULL PRIMARY KEY,
   customer VARCHAR(255) NOT NULL,
   phone VARCHAR(30) NOT NULL,
+  address VARCHAR(512) NULL,
   product_name VARCHAR(255) NOT NULL,
   amount INT UNSIGNED NOT NULL DEFAULT 0 COMMENT 'Amount in NPR',
   payment ENUM('COD','Prepayment') NOT NULL DEFAULT 'COD',

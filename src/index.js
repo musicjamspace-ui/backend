@@ -9,6 +9,7 @@ import multer from "multer";
 import path from "path";
 import fs from "fs";
 import { fileURLToPath } from "url";
+import { SEED_STORE_PRODUCTS } from "./seedStoreProducts.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const UPLOAD_DIR = path.resolve(__dirname, "../../client/public/uploads");
@@ -39,10 +40,27 @@ const PORT = Number(process.env.PORT) || 3001;
 /** Listen address: `0.0.0.0` = all interfaces (LAN + localhost). Use `127.0.0.1` to block remote access. */
 const HOST = process.env.HOST || "0.0.0.0";
 const JWT_SECRET = process.env.JWT_SECRET || "dev-insecure-change-me";
-const DEFAULT_CLIENT_ORIGINS = ["http://localhost:8080", "http://127.0.0.1:8080"];
+const DEFAULT_CLIENT_ORIGINS = [
+  "http://localhost:8080",
+  "http://127.0.0.1:8080",
+  "http://localhost:3000",
+  "http://127.0.0.1:3000",
+];
 const extraOrigins =
   process.env.CLIENT_ORIGIN?.split(",").map((s) => s.trim()).filter(Boolean) ?? [];
 const CLIENT_ORIGINS = [...new Set([...DEFAULT_CLIENT_ORIGINS, ...extraOrigins])];
+
+/** Any http://localhost:* or http://127.0.0.1:* (so Next on any port can call a remote API during dev). */
+function isLocalDevOrigin(origin) {
+  if (typeof origin !== "string" || !origin) return false;
+  try {
+    const u = new URL(origin);
+    if (u.protocol !== "http:") return false;
+    return u.hostname === "localhost" || u.hostname === "127.0.0.1";
+  } catch {
+    return false;
+  }
+}
 const RETENTION_DAYS = 30;
 
 /** Same calendar zone as the client (`Asia/Kathmandu`) for interpreting any stray JS Date from the driver. */
@@ -88,8 +106,11 @@ const pool = mysql.createPool({
   // Without this, mysql2 applies the OS/server timezone, which shifts dates
   // in Nepal (UTC+5:45) and makes calendar slots not match.
   dateStrings: true,
-  // Ensure TINYINT columns (room_id, hour_slot) arrive as JS numbers, not strings.
+  // Only coerce integers for `bookings` — applying this to all tables breaks mysql2 when reading
+  // `store_products` (e.g. JSON / wider integer types) and yields "Should not reach here".
   typeCast(field, next) {
+    const tbl = String(field.orgTable || field.table || "");
+    if (!/^bookings$/i.test(tbl)) return next();
     if (field.type === "TINY" || field.type === "SHORT" || field.type === "LONG" || field.type === "LONGLONG") {
       return Number(field.string());
     }
@@ -150,6 +171,80 @@ async function purgeOldBookings() {
   }
 }
 
+async function ensureStoreOrdersAddressColumn() {
+  const dbName = process.env.MYSQL_DATABASE || "jamspace";
+  const [rows] = await pool.execute(
+    `SELECT COUNT(*) AS cnt
+     FROM information_schema.COLUMNS
+     WHERE TABLE_SCHEMA = ?
+       AND TABLE_NAME = 'store_orders'
+       AND COLUMN_NAME = 'address'`,
+    [dbName],
+  );
+  const row = rows?.[0];
+  const cnt = Number(row?.cnt ?? row?.CNT ?? Object.values(row ?? {})[0] ?? 0);
+  if (cnt > 0) return;
+  try {
+    await pool.execute(`ALTER TABLE store_orders ADD COLUMN address VARCHAR(512) NULL AFTER phone`);
+    console.log("[db] migrated store_orders: added address column");
+  } catch (e) {
+    // Already added (race, or schema check failed on some hosts)
+    if (e.errno === 1060 || e.code === "ER_DUP_FIELDNAME") return;
+    if (String(e.message || "").includes("Duplicate column name")) return;
+    throw e;
+  }
+}
+
+async function seedStoreProductsIfEmpty() {
+  const dbName = process.env.MYSQL_DATABASE || "jamspace";
+  const [rows] = await pool.execute(
+    `SELECT COUNT(*) AS cnt FROM information_schema.TABLES
+     WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'store_products'`,
+    [dbName],
+  );
+  const trow = rows?.[0];
+  const tableExists = Number(trow?.cnt ?? trow?.CNT ?? Object.values(trow ?? {})[0] ?? 0) > 0;
+  if (!tableExists) {
+    console.warn("[db] store_products table missing — skip seed (run database.sql)");
+    return;
+  }
+
+  const [countRows] = await pool.execute(`SELECT COUNT(*) AS cnt FROM store_products`);
+  const crow = countRows?.[0];
+  const existing = Number(crow?.cnt ?? crow?.CNT ?? Object.values(crow ?? {})[0] ?? 0);
+  if (existing > 0) return;
+
+  let inserted = 0;
+  for (const p of SEED_STORE_PRODUCTS) {
+    const imgs = Array.isArray(p.images) && p.images.length ? p.images : [];
+    try {
+      const [res] = await pool.execute(
+        `INSERT IGNORE INTO store_products (id, name, category, price, image, images, description, highlights, specs, best_for)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          p.id,
+          p.name,
+          p.category ?? "",
+          Number(p.price),
+          String(p.image || "").trim() || "/jamspace.jpg",
+          JSON.stringify(imgs),
+          String(p.description ?? ""),
+          JSON.stringify(p.highlights ?? []),
+          JSON.stringify(p.specs ?? []),
+          JSON.stringify(p.bestFor ?? []),
+        ],
+      );
+      inserted += res.affectedRows ?? 0;
+    } catch (e) {
+      if (e.errno === 1062 || e.code === "ER_DUP_ENTRY") continue;
+      throw e;
+    }
+  }
+  if (inserted > 0) {
+    console.log(`[db] seeded store_products (${inserted} new row(s), ${SEED_STORE_PRODUCTS.length} in catalogue)`);
+  }
+}
+
 function requireAuth(req, res, next) {
   const h = req.headers.authorization;
   if (!h?.startsWith("Bearer ")) {
@@ -169,10 +264,14 @@ app.use(
     origin(origin, cb) {
       if (!origin) return cb(null, true);
       if (CLIENT_ORIGINS.includes(origin)) return cb(null, true);
+      if (isLocalDevOrigin(origin)) return cb(null, true);
+      console.warn(`[cors] blocked Origin: ${origin} (allowed list + localhost/127.* http only)`);
       return cb(null, false);
     },
     credentials: true,
+    methods: ["GET", "HEAD", "POST", "PATCH", "DELETE", "OPTIONS"],
     allowedHeaders: ["Content-Type", "Authorization"],
+    optionsSuccessStatus: 204,
   }),
 );
 app.use(express.json({ limit: "1mb" }));
@@ -405,6 +504,72 @@ app.post("/api/upload", requireAuth, (req, res, next) => {
 const VALID_PAYMENT = new Set(["COD", "Prepayment"]);
 const VALID_ORDER_STATUS = new Set(["New", "Contacted", "Dispatched", "Delivered"]);
 
+const PRODUCT_SELECT_FIELDS = `id, name, category, price, image, images, description, highlights, specs, best_for`;
+
+/** JSON column or legacy TEXT / bad data — never throw. */
+function parseJsonArray(val, fallback = []) {
+  if (val == null || val === "") return fallback;
+  if (Array.isArray(val)) return val.map((x) => (x == null ? "" : String(x)));
+  if (typeof val === "object") return fallback;
+  if (typeof val === "string") {
+    const t = val.trim();
+    if (!t) return fallback;
+    try {
+      const p = JSON.parse(t);
+      if (Array.isArray(p)) return p.map((x) => (x == null ? "" : String(x)));
+    } catch {
+      /* plain text lines or comma-separated */
+      return t
+        .split(/\n|,/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+    }
+  }
+  return fallback;
+}
+
+function parseJsonSpecs(val, fallback = []) {
+  if (val == null || val === "") return fallback;
+  if (Array.isArray(val)) {
+    return val
+      .map((x) => (x && typeof x === "object" ? x : null))
+      .filter(Boolean)
+      .map((o) => ({ label: String(o.label ?? ""), value: String(o.value ?? "") }));
+  }
+  if (typeof val === "string") {
+    const t = val.trim();
+    if (!t) return fallback;
+    try {
+      const p = JSON.parse(t);
+      if (Array.isArray(p)) {
+        return p
+          .map((x) => (x && typeof x === "object" ? x : null))
+          .filter(Boolean)
+          .map((o) => ({ label: String(o.label ?? ""), value: String(o.value ?? "") }));
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  return fallback;
+}
+
+function parseJsonImages(val, fallback = []) {
+  if (val == null || val === "") return fallback;
+  if (Array.isArray(val)) return val.map((x) => String(x ?? "").trim()).filter(Boolean);
+  if (typeof val === "string") {
+    const t = val.trim();
+    if (!t) return fallback;
+    try {
+      const p = JSON.parse(t);
+      if (Array.isArray(p)) return p.map((x) => String(x ?? "").trim()).filter(Boolean);
+    } catch {
+      return [];
+    }
+  }
+  return fallback;
+}
+
 function rowToProduct(row) {
   return {
     id: String(row.id),
@@ -412,11 +577,11 @@ function rowToProduct(row) {
     category: sqlUtf8(row.category),
     price: Number(row.price),
     image: sqlUtf8(row.image),
-    images: row.images ? (typeof row.images === "string" ? JSON.parse(row.images) : row.images) : [],
+    images: parseJsonImages(row.images),
     description: sqlUtf8(row.description ?? ""),
-    highlights: row.highlights ? (typeof row.highlights === "string" ? JSON.parse(row.highlights) : row.highlights) : [],
-    specs: row.specs ? (typeof row.specs === "string" ? JSON.parse(row.specs) : row.specs) : [],
-    bestFor: row.best_for ? (typeof row.best_for === "string" ? JSON.parse(row.best_for) : row.best_for) : [],
+    highlights: parseJsonArray(row.highlights),
+    specs: parseJsonSpecs(row.specs),
+    bestFor: parseJsonArray(row.best_for),
   };
 }
 
@@ -424,13 +589,33 @@ function rowToProduct(row) {
 app.get("/api/products", async (_req, res) => {
   try {
     const [rows] = await pool.execute(
-      `SELECT id, name, category, price, image, images, description, highlights, specs, best_for
+      `SELECT ${PRODUCT_SELECT_FIELDS}
        FROM store_products ORDER BY created_at ASC`,
     );
     res.json(rows.map(rowToProduct));
   } catch (e) {
     console.error(e);
     res.status(500).json({ error: "Failed to load products" });
+  }
+});
+
+// GET /api/products/:id — public
+app.get("/api/products/:id", async (req, res) => {
+  const { id } = req.params;
+  if (typeof id !== "string" || !id.trim() || id.includes("..")) {
+    return res.status(400).json({ error: "Invalid product id" });
+  }
+  try {
+    const [rows] = await pool.execute(
+      `SELECT ${PRODUCT_SELECT_FIELDS}
+       FROM store_products WHERE id = ?`,
+      [id.trim()],
+    );
+    if (!rows.length) return res.status(404).json({ error: "Product not found" });
+    res.json(rowToProduct(rows[0]));
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: "Failed to load product" });
   }
 });
 
@@ -456,7 +641,10 @@ app.post("/api/products", requireAuth, async (req, res) => {
         JSON.stringify(Array.isArray(bestFor) ? bestFor : []),
       ],
     );
-    const [rows] = await pool.execute(`SELECT * FROM store_products WHERE id = ?`, [id.trim()]);
+    const [rows] = await pool.execute(
+      `SELECT ${PRODUCT_SELECT_FIELDS} FROM store_products WHERE id = ?`,
+      [id.trim()],
+    );
     res.status(201).json(rowToProduct(rows[0]));
   } catch (e) {
     if (e.code === "ER_DUP_ENTRY") return res.status(409).json({ error: "Product ID already exists" });
@@ -470,7 +658,10 @@ app.patch("/api/products/:id", requireAuth, async (req, res) => {
   const { id } = req.params;
   const body = req.body ?? {};
   try {
-    const [existing] = await pool.execute(`SELECT * FROM store_products WHERE id = ?`, [id]);
+    const [existing] = await pool.execute(
+      `SELECT ${PRODUCT_SELECT_FIELDS} FROM store_products WHERE id = ?`,
+      [id],
+    );
     if (!existing.length) return res.status(404).json({ error: "Product not found" });
     const cur = rowToProduct(existing[0]);
     const next = {
@@ -491,7 +682,10 @@ app.patch("/api/products/:id", requireAuth, async (req, res) => {
        JSON.stringify(next.images), next.description, JSON.stringify(next.highlights),
        JSON.stringify(next.specs), JSON.stringify(next.bestFor), id],
     );
-    const [rows] = await pool.execute(`SELECT * FROM store_products WHERE id = ?`, [id]);
+    const [rows] = await pool.execute(
+      `SELECT ${PRODUCT_SELECT_FIELDS} FROM store_products WHERE id = ?`,
+      [id],
+    );
     res.json(rowToProduct(rows[0]));
   } catch (e) {
     console.error(e);
@@ -519,6 +713,7 @@ function rowToOrder(row) {
     id: String(row.id),
     customer: sqlUtf8(row.customer),
     phone: sqlUtf8(row.phone),
+    address: row.address ? sqlUtf8(row.address) : "",
     productName: sqlUtf8(row.product_name),
     amount: Number(row.amount),
     payment: String(row.payment),
@@ -532,7 +727,7 @@ function rowToOrder(row) {
 app.get("/api/orders", requireAuth, async (_req, res) => {
   try {
     const [rows] = await pool.execute(
-      `SELECT id, customer, phone, product_name, amount, payment, status, notes, created_at
+      `SELECT id, customer, phone, address, product_name, amount, payment, status, notes, created_at
        FROM store_orders ORDER BY created_at DESC`,
     );
     res.json(rows.map(rowToOrder));
@@ -545,7 +740,7 @@ app.get("/api/orders", requireAuth, async (_req, res) => {
 // POST /api/orders — public (Buy Now from store)
 app.post("/api/orders", async (req, res) => {
   const body = req.body ?? {};
-  const { id, customer, phone, productName, amount, payment = "COD", notes } = body;
+  const { id, customer, phone, address, productName, amount, payment = "COD", notes } = body;
   if (typeof id !== "string" || !id.trim()) return res.status(400).json({ error: "id required" });
   if (typeof customer !== "string" || !customer.trim()) return res.status(400).json({ error: "customer required" });
   if (typeof phone !== "string" || !phone.trim()) return res.status(400).json({ error: "phone required" });
@@ -554,10 +749,14 @@ app.post("/api/orders", async (req, res) => {
   if (!Number.isFinite(amountNum) || amountNum <= 0) return res.status(400).json({ error: "valid amount required" });
   if (!VALID_PAYMENT.has(payment)) return res.status(400).json({ error: "payment must be COD or Prepayment" });
   try {
+    const addressText =
+      address != null && String(address).trim()
+        ? String(address).trim().slice(0, 512)
+        : null;
     await pool.execute(
-      `INSERT INTO store_orders (id, customer, phone, product_name, amount, payment, status, notes)
-       VALUES (?, ?, ?, ?, ?, ?, 'New', ?)`,
-      [id.trim(), customer.trim(), phone.trim(), productName.trim(), amountNum, payment, notes ? String(notes).trim() : null],
+      `INSERT INTO store_orders (id, customer, phone, address, product_name, amount, payment, status, notes)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'New', ?)`,
+      [id.trim(), customer.trim(), phone.trim(), addressText, productName.trim(), amountNum, payment, notes ? String(notes).trim() : null],
     );
     const [rows] = await pool.execute(`SELECT * FROM store_orders WHERE id = ?`, [id.trim()]);
     res.status(201).json(rowToOrder(rows[0]));
@@ -579,6 +778,12 @@ app.patch("/api/orders/:id", requireAuth, async (req, res) => {
     const next = {
       customer: body.customer !== undefined ? String(body.customer).trim() : cur.customer,
       phone: body.phone !== undefined ? String(body.phone).trim() : cur.phone,
+      address:
+        body.address !== undefined
+          ? body.address
+            ? String(body.address).trim().slice(0, 512)
+            : ""
+          : cur.address,
       productName: body.productName !== undefined ? String(body.productName).trim() : cur.productName,
       amount: body.amount !== undefined ? Number(body.amount) : cur.amount,
       payment: body.payment !== undefined ? String(body.payment) : cur.payment,
@@ -588,9 +793,9 @@ app.patch("/api/orders/:id", requireAuth, async (req, res) => {
     if (!VALID_PAYMENT.has(next.payment)) return res.status(400).json({ error: "Invalid payment type" });
     if (!VALID_ORDER_STATUS.has(next.status)) return res.status(400).json({ error: "Invalid status" });
     await pool.execute(
-      `UPDATE store_orders SET customer=?, phone=?, product_name=?, amount=?, payment=?, status=?, notes=?
+      `UPDATE store_orders SET customer=?, phone=?, address=?, product_name=?, amount=?, payment=?, status=?, notes=?
        WHERE id = ?`,
-      [next.customer, next.phone, next.productName, next.amount, next.payment, next.status, next.notes, id],
+      [next.customer, next.phone, next.address || null, next.productName, next.amount, next.payment, next.status, next.notes, id],
     );
     const [rows] = await pool.execute(`SELECT * FROM store_orders WHERE id = ?`, [id]);
     res.json(rowToOrder(rows[0]));
@@ -617,6 +822,8 @@ app.listen(PORT, HOST, async () => {
   const dbName = process.env.MYSQL_DATABASE || "jamspace";
   const dbHost = process.env.MYSQL_HOST || "127.0.0.1";
   const dbPort = Number(process.env.MYSQL_PORT) || 3306;
+  console.log(`[cors] exact allowlist: ${CLIENT_ORIGINS.join(" | ")}`);
+  console.log("[cors] also allows any http://localhost:* and http://127.0.0.1:* (local dev vs remote API)");
   console.log(`Jamspace API http://localhost:${PORT}`);
   if (HOST === "0.0.0.0" || HOST === "::") {
     const lan = lanApiUrls(PORT);
@@ -629,6 +836,8 @@ app.listen(PORT, HOST, async () => {
   try {
     await pool.query("SELECT 1");
     console.log(`[db] OK — ${dbName} @ ${dbHost}:${dbPort}`);
+    await ensureStoreOrdersAddressColumn();
+    await seedStoreProductsIfEmpty();
   } catch (e) {
     console.error("[db] MySQL connection failed:", e.message);
     console.error(`      Check server/.env (user ${process.env.MYSQL_USER || "root"}, database ${dbName}) and that MySQL is running.`);
