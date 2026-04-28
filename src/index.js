@@ -9,6 +9,7 @@ import multer from "multer";
 import path from "path";
 import fs from "fs";
 import { fileURLToPath } from "url";
+import { v2 as cloudinary } from "cloudinary";
 import { SEED_STORE_PRODUCTS } from "./seedStoreProducts.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -20,21 +21,60 @@ try {
   console.error("[uploads] failed to create dir:", e.message);
 }
 
-const storage = multer.diskStorage({
-  destination: (_req, _file, cb) => cb(null, UPLOAD_DIR),
-  filename: (_req, file, cb) => {
-    const ext = path.extname(file.originalname).toLowerCase().replace(/[^.a-z0-9]/g, "");
-    cb(null, `${Date.now()}-${Math.random().toString(36).slice(2)}${ext || ".jpg"}`);
-  },
-});
+const CLOUDINARY_URL = process.env.CLOUDINARY_URL?.trim() || "";
+const cloudinaryUrlMatch = /^cloudinary:\/\/([^:]+):([^@]+)@(.+)$/.exec(CLOUDINARY_URL);
+const CLOUDINARY_CLOUD_NAME =
+  process.env.CLOUDINARY_CLOUD_NAME?.trim() || cloudinaryUrlMatch?.[3]?.trim() || "";
+const CLOUDINARY_API_KEY =
+  process.env.CLOUDINARY_API_KEY?.trim() || cloudinaryUrlMatch?.[1]?.trim() || "";
+const CLOUDINARY_API_SECRET =
+  process.env.CLOUDINARY_API_SECRET?.trim() || cloudinaryUrlMatch?.[2]?.trim() || "";
+const CLOUDINARY_UPLOAD_FOLDER = process.env.CLOUDINARY_UPLOAD_FOLDER?.trim() || "jamspace/products";
+const CLOUDINARY_ENABLED =
+  Boolean(CLOUDINARY_CLOUD_NAME) && Boolean(CLOUDINARY_API_KEY) && Boolean(CLOUDINARY_API_SECRET);
+
+if (CLOUDINARY_ENABLED) {
+  cloudinary.config({
+    cloud_name: CLOUDINARY_CLOUD_NAME,
+    api_key: CLOUDINARY_API_KEY,
+    api_secret: CLOUDINARY_API_SECRET,
+    secure: true,
+  });
+  console.log("[uploads] storage: cloudinary");
+} else {
+  console.log("[uploads] storage: local (CLOUDINARY_URL or CLOUDINARY_* env not set)");
+}
+
 const upload = multer({
-  storage,
+  storage: multer.memoryStorage(),
   limits: { fileSize: 8 * 1024 * 1024 },
   fileFilter: (_req, file, cb) => {
     if (file.mimetype.startsWith("image/")) return cb(null, true);
     cb(new Error("Only image files are allowed"));
   },
 });
+
+function localUploadFileName(originalname) {
+  const ext = path.extname(String(originalname || "")).toLowerCase().replace(/[^.a-z0-9]/g, "");
+  return `${Date.now()}-${Math.random().toString(36).slice(2)}${ext || ".jpg"}`;
+}
+
+function uploadToCloudinary(file) {
+  return new Promise((resolve, reject) => {
+    const stream = cloudinary.uploader.upload_stream(
+      {
+        folder: CLOUDINARY_UPLOAD_FOLDER,
+        resource_type: "image",
+      },
+      (error, result) => {
+        if (error) return reject(error);
+        if (!result?.secure_url) return reject(new Error("Cloudinary returned no secure_url"));
+        resolve(result.secure_url);
+      },
+    );
+    stream.end(file.buffer);
+  });
+}
 
 const PORT = Number(process.env.PORT) || 3001;
 /** Listen address: `0.0.0.0` = all interfaces (LAN + localhost). Use `127.0.0.1` to block remote access. */
@@ -282,6 +322,9 @@ app.use((req, _res, next) => {
   next();
 });
 
+// Public access for uploaded store product images.
+app.use("/uploads", express.static(UPLOAD_DIR));
+
 app.get("/", (_req, res) => {
   res.type("html").send(`<!DOCTYPE html>
 <html lang="en">
@@ -492,10 +535,25 @@ app.post("/api/upload", requireAuth, (req, res, next) => {
       return res.status(400).json({ error: err.message ?? "Upload failed" });
     }
     if (!req.file) return res.status(400).json({ error: "No file received" });
-    // Ensure uploads dir exists (failsafe)
-    fs.mkdirSync(UPLOAD_DIR, { recursive: true });
-    console.log("[upload ok]", req.file.filename);
-    res.json({ url: `/uploads/${req.file.filename}` });
+    (async () => {
+      try {
+        if (CLOUDINARY_ENABLED) {
+          const url = await uploadToCloudinary(req.file);
+          console.log("[upload ok] cloudinary");
+          return res.json({ url });
+        }
+        fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+        const filename = localUploadFileName(req.file.originalname);
+        const localPath = path.join(UPLOAD_DIR, filename);
+        fs.writeFileSync(localPath, req.file.buffer);
+        console.log("[upload ok]", filename);
+        return res.json({ url: `/uploads/${filename}` });
+      } catch (uploadErr) {
+        const msg = uploadErr instanceof Error ? uploadErr.message : "Upload failed";
+        console.error("[upload error]", msg);
+        return res.status(400).json({ error: msg });
+      }
+    })().catch(next);
   });
 });
 
